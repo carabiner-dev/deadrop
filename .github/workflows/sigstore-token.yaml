@@ -1,0 +1,134 @@
+# SPDX-FileCopyrightText: Copyright 2026 Carabiner Systems, Inc
+# SPDX-License-Identifier: Apache-2.0
+
+# Shows the identity a workflow job of this repository signs keyless with:
+# it logs in as the repository, asks for a token for sigstore, and prints
+# what that token says. The token is what Fulcio would turn into a signing
+# certificate, so its claims are what the certificate's identity and
+# extensions would be.
+#
+# How a job logs in, with no secret and no OIDC token of GitHub's:
+#
+#  1. it posts its own GITHUB_TOKEN, with the run and the job it is, to the
+#     platform's GitHub system link, which asks GitHub whose token that is
+#     and what the run is, and answers a short-lived signed assertion that
+#     the job is this repository's;
+#  2. it exchanges the assertion at the auth server (an RFC 8693 token
+#     exchange) for a token whose audience is "sigstore".
+#
+# The system link vouches only for a workflow file that carries the
+# platform's login step. This workflow does the login by hand, to show each
+# call, so it names the step here for that check: carabiner-dev/actions/login
+#
+# Nothing is signed and nothing is published: the token is decoded, a few of
+# its claims are printed, and it expires ten minutes later.
+name: sigstore-token
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: The platform to log in to
+        type: choice
+        default: prod
+        options:
+          - prod
+          - dev
+
+permissions: {}
+
+jobs:
+  token:
+    name: Sigstore token for this repository
+    runs-on: ubuntu-latest
+    permissions:
+      # Enough for GitHub to say whose token this is. The token is sent to
+      # the system link, so it is given nothing it could change.
+      contents: read
+      # To read this run's jobs and find which one this is.
+      actions: read
+    env:
+      LINK_URL: ${{ inputs.environment == 'dev' && 'https://github.link.dev.carabiner.dev' || 'https://github.link.carabiner.dev' }}
+
+    steps:
+      - name: Log in as the repository and decode its sigstore token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # A response that is not the JSON expected is shown, then fails.
+          fail() {
+            echo "::error::$1"
+            if [ -n "${2:-}" ]; then
+              echo "$2" | jq 'del(.assertion, .access_token)' 2>/dev/null || echo "$2"
+            fi
+            exit 1
+          }
+
+          # Which job of the run this is: the one on this runner.
+          jobs="$(curl -sS --fail-with-body \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H 'Accept: application/vnd.github+json' \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs")" \
+            || fail "could not read the jobs of run ${GITHUB_RUN_ID}" "${jobs:-}"
+          job_id="$(echo "${jobs}" | jq -r --arg runner "${RUNNER_NAME}" \
+            '[.jobs[] | select(.runner_name == $runner)][0].id // empty')"
+          [ -n "${job_id}" ] || fail "this job is not among the jobs of run ${GITHUB_RUN_ID}" "${jobs}"
+          echo "run ${GITHUB_RUN_ID}, job ${job_id}"
+
+          # 1. The system link: is this job the repository's?
+          login="$(jq -n --arg t "${GH_TOKEN}" --argjson run "${GITHUB_RUN_ID}" --argjson job "${job_id}" \
+            '{github_token: $t, run_id: $run, job_id: $job}' \
+            | curl -sS -X POST "${LINK_URL}/token" -H 'Content-Type: application/json' --data-binary @-)"
+          assertion="$(echo "${login}" | jq -r '.assertion // empty' 2>/dev/null || true)"
+          [ -n "${assertion}" ] || fail "the system link did not vouch for the job (${LINK_URL})" "${login}"
+          echo "::add-mask::${assertion}"
+          exchange_url="$(echo "${login}" | jq -r '.exchange_url')"
+          echo "the system link vouches for the job; exchanging at ${exchange_url}"
+
+          # 2. The auth server: the assertion for a sigstore token.
+          response="$(curl -sS -X POST "${exchange_url%/}/token" \
+            -H 'Accept: application/json' \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+            --data-urlencode "subject_token=${assertion}" \
+            --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:jwt' \
+            --data-urlencode 'audience=sigstore')"
+          token="$(echo "${response}" | jq -r '.access_token // empty' 2>/dev/null || true)"
+          [ -n "${token}" ] || fail "the auth server issued no sigstore token" "${response}"
+          echo "::add-mask::${token}"
+
+          # The claims, decoded. The token itself is never printed.
+          payload="$(echo "${token}" | cut -d. -f2 | tr '_-' '/+')"
+          while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="${payload}="; done
+          claims="$(echo "${payload}" | base64 -d)"
+
+          # What a certificate would be made of: the issuer and the identity,
+          # and the claims Fulcio copies into the certificate's extensions.
+          shown="$(echo "${claims}" | jq '{
+            iss, sub, aud, iat, exp,
+            repository_id, namespace,
+            repository_url, repository_visibility,
+            sha, ref,
+            pipeline_path, pipeline_ref, pipeline_run_url,
+            runner_environment, trigger
+          } | with_entries(select(.value != null))')"
+          echo "${shown}"
+
+          {
+            echo "### Sigstore token for \`${GITHUB_REPOSITORY}\`"
+            echo
+            echo "Issued by \`$(echo "${claims}" | jq -r .iss)\`, valid for $(( $(echo "${claims}" | jq -r .exp) - $(echo "${claims}" | jq -r .iat) )) seconds."
+            echo
+            echo '```json'
+            echo "${shown}"
+            echo '```'
+            echo
+            echo "Claims the token does not carry: $(echo "${claims}" | jq -r '
+              ["ref","pipeline_ref","pipeline_run_url","runner_environment","trigger","repository_url","repository_visibility"]
+              - keys | if length == 0 then "none of the build claims is missing" else join(", ") end')"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          # It is a token for sigstore and nothing else.
+          [ "$(echo "${claims}" | jq -r '.aud | if type == "array" then .[0] else . end')" = "sigstore" ] \
+            || fail "the token's audience is not sigstore"
