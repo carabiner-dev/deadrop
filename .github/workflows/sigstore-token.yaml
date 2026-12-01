@@ -66,15 +66,24 @@ jobs:
             exit 1
           }
 
-          # Which job of the run this is: the one on this runner.
-          jobs="$(curl -sS --fail-with-body \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H 'Accept: application/vnd.github+json' \
-            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs")" \
-            || fail "could not read the jobs of run ${GITHUB_RUN_ID}" "${jobs:-}"
-          job_id="$(echo "${jobs}" | jq -r --arg runner "${RUNNER_NAME}" \
-            '[.jobs[] | select(.runner_name == $runner)][0].id // empty')"
-          [ -n "${job_id}" ] || fail "this job is not among the jobs of run ${GITHUB_RUN_ID}" "${jobs}"
+          # Which job of the run this is: the one on this runner. GitHub's
+          # API can take a few seconds to say the job has a runner and is in
+          # progress, and the system link vouches only for a job GitHub
+          # reports as running, so wait for it to say so.
+          job_id=""
+          for _ in $(seq 1 30); do
+            jobs="$(curl -sS --fail-with-body \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H 'Accept: application/vnd.github+json' \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs")" \
+              || fail "could not read the jobs of run ${GITHUB_RUN_ID}" "${jobs:-}"
+            job_id="$(echo "${jobs}" | jq -r --arg runner "${RUNNER_NAME}" \
+              '[.jobs[] | select(.runner_name == $runner and .status == "in_progress")][0].id // empty')"
+            [ -n "${job_id}" ] && break
+            sleep 2
+          done
+          [ -n "${job_id}" ] || fail "GitHub does not report this job as running on ${RUNNER_NAME}" \
+            "$(echo "${jobs}" | jq '{jobs: [.jobs[] | {id, name, status, runner_name}]}')"
           echo "run ${GITHUB_RUN_ID}, job ${job_id}"
 
           # 1. The system link: is this job the repository's?
