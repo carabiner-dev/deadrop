@@ -1,0 +1,141 @@
+# SPDX-FileCopyrightText: Copyright 2026 Carabiner Systems, Inc
+# SPDX-License-Identifier: Apache-2.0
+
+# Asks Sigstore's staging Fulcio for the signing certificate a job of this
+# repository would sign keyless with, and shows it: the identity it names
+# and the extensions Fulcio made of the token's claims. It is how the
+# Carabiner issuer is checked on Sigstore's staging instance before it
+# reaches the public one (sigstore/fulcio#2557).
+#
+# The job logs in as the repository, as the sigstore-token workflow does
+# and explains: its GITHUB_TOKEN to the platform's GitHub system link for an
+# assertion, the assertion to the auth server for a token whose audience is
+# "sigstore". The system link vouches only for a workflow file that carries
+# the platform's login step, which this one does by hand, so it is named
+# here for that check: carabiner-dev/actions/login
+#
+# Then hack/sigstore-staging-cert.sh asks Fulcio for a certificate with a
+# key made for the request and thrown away. Nothing is signed. The
+# certificate is public: staging's certificate transparency log has it.
+name: sigstore-staging-cert
+
+on:
+  workflow_dispatch:
+    inputs:
+      fulcio-url:
+        # A choice, not any address: the job's token is sent there.
+        description: The Fulcio to ask for the certificate
+        type: choice
+        default: https://fulcio.sigstage.dev
+        options:
+          - https://fulcio.sigstage.dev
+          - https://fulcio.sigstore.dev
+
+permissions: {}
+
+jobs:
+  certificate:
+    name: Staging certificate for this repository
+    runs-on: ubuntu-latest
+    permissions:
+      # To check out the script, and enough for GitHub to say whose token
+      # this is. The token is sent to the system link, so it is given
+      # nothing it could change.
+      contents: read
+      # To read this run's jobs and find which one this is.
+      actions: read
+    env:
+      # Staging Fulcio trusts the production issuer.
+      LINK_URL: https://github.link.carabiner.dev
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in as the repository for a sigstore token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # A response that is not the JSON expected is shown, then fails.
+          fail() {
+            echo "::error::$1"
+            if [ -n "${2:-}" ]; then
+              echo "$2" | jq 'del(.assertion, .access_token)' 2>/dev/null || echo "$2"
+            fi
+            exit 1
+          }
+
+          # Which job of the run this is: the one on this runner. GitHub's
+          # API can take a few seconds to say the job has a runner and is in
+          # progress, and the system link vouches only for a job GitHub
+          # reports as running, so wait for it to say so.
+          job_id=""
+          for _ in $(seq 1 30); do
+            jobs="$(curl -sS --fail-with-body \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H 'Accept: application/vnd.github+json' \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs")" \
+              || fail "could not read the jobs of run ${GITHUB_RUN_ID}" "${jobs:-}"
+            job_id="$(echo "${jobs}" | jq -r --arg runner "${RUNNER_NAME}" \
+              '[.jobs[] | select(.runner_name == $runner and .status == "in_progress")][0].id // empty')"
+            [ -n "${job_id}" ] && break
+            sleep 2
+          done
+          [ -n "${job_id}" ] || fail "GitHub does not report this job as running on ${RUNNER_NAME}" \
+            "$(echo "${jobs}" | jq '{jobs: [.jobs[] | {id, name, status, runner_name}]}')"
+          echo "run ${GITHUB_RUN_ID}, job ${job_id}"
+
+          # 1. The system link: is this job the repository's?
+          login="$(jq -n --arg t "${GH_TOKEN}" --argjson run "${GITHUB_RUN_ID}" --argjson job "${job_id}" \
+            '{github_token: $t, run_id: $run, job_id: $job}' \
+            | curl -sS -X POST "${LINK_URL}/token" -H 'Content-Type: application/json' --data-binary @-)"
+          assertion="$(echo "${login}" | jq -r '.assertion // empty' 2>/dev/null || true)"
+          [ -n "${assertion}" ] || fail "the system link did not vouch for the job (${LINK_URL})" "${login}"
+          echo "::add-mask::${assertion}"
+          exchange_url="$(echo "${login}" | jq -r '.exchange_url')"
+          echo "the system link vouches for the job; exchanging at ${exchange_url}"
+
+          # 2. The auth server: the assertion for a sigstore token.
+          response="$(curl -sS -X POST "${exchange_url%/}/token" \
+            -H 'Accept: application/json' \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+            --data-urlencode "subject_token=${assertion}" \
+            --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:jwt' \
+            --data-urlencode 'audience=sigstore')"
+          token="$(echo "${response}" | jq -r '.access_token // empty' 2>/dev/null || true)"
+          [ -n "${token}" ] || fail "the auth server issued no sigstore token" "${response}"
+          echo "::add-mask::${token}"
+
+          # For the next step, and for nothing after the job.
+          umask 077
+          printf '%s' "${token}" > "${RUNNER_TEMP}/sigstore-token"
+          echo "a sigstore token for ${GITHUB_REPOSITORY} was issued"
+
+      - name: Ask Fulcio for the certificate
+        env:
+          FULCIO_URL: ${{ inputs.fulcio-url }}
+          KEEP_CERT: ${{ runner.temp }}/certificate.pem
+        run: |
+          set -euo pipefail
+          trap 'rm -f "${RUNNER_TEMP}/sigstore-token"' EXIT
+
+          hack/sigstore-staging-cert.sh "${RUNNER_TEMP}/sigstore-token" | tee "${RUNNER_TEMP}/report.txt"
+
+          {
+            echo "### Certificate from \`${FULCIO_URL}\` for \`${GITHUB_REPOSITORY}\`"
+            echo
+            echo '```'
+            cat "${RUNNER_TEMP}/report.txt"
+            echo '```'
+            echo
+            echo '<details><summary>The certificate</summary>'
+            echo
+            echo '```'
+            cat "${KEEP_CERT}"
+            echo '```'
+            echo
+            echo '</details>'
+          } >> "${GITHUB_STEP_SUMMARY}"
