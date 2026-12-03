@@ -95,8 +95,9 @@ openssl x509 -in "${work}/cert.pem" -noout -subject -issuer -dates -ext subjectA
 # Fulcio's extensions, by their OID (docs/oid-info.md in sigstore/fulcio).
 echo
 echo "== What Fulcio made of the claims"
-openssl x509 -in "${work}/cert.pem" -noout -text | python3 -c '
-import sys, re
+python3 - "${work}/cert.pem" << 'PY'
+import base64, re, sys
+
 names = {
     "1.3.6.1.4.1.57264.1.1": "issuer (v1)",
     "1.3.6.1.4.1.57264.1.8": "issuer",
@@ -114,20 +115,59 @@ names = {
     "1.3.6.1.4.1.57264.1.20": "build trigger",
     "1.3.6.1.4.1.57264.1.21": "run invocation URI",
     "1.3.6.1.4.1.57264.1.22": "source repository visibility at signing",
+    "1.3.6.1.4.1.57264.1.23": "deployment environment",
+    "1.3.6.1.4.1.57264.1.24": "token subject",
 }
-lines = sys.stdin.read().splitlines()
+
+
+def tlv(der, at):
+    """One DER element at an offset: its tag, its value and where the next starts."""
+    tag, length, at = der[at], der[at + 1], at + 2
+    if length & 0x80:
+        n = length & 0x7F
+        length, at = int.from_bytes(der[at:at + n], "big"), at + n
+    return tag, der[at:at + length], at + length
+
+
+def children(der):
+    at = 0
+    while at < len(der):
+        tag, value, at = tlv(der, at)
+        yield tag, value
+
+
+def oid(raw):
+    arcs, n = [raw[0] // 40, raw[0] % 40], 0
+    for byte in raw[1:]:
+        n = (n << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            arcs.append(n)
+            n = 0
+    return ".".join(map(str, arcs))
+
+
+pem = open(sys.argv[1]).read()
+der = base64.b64decode("".join(re.findall(r"^[A-Za-z0-9+/=]+$", pem, re.M)))
+_, certificate, _ = tlv(der, 0)
+_, tbs, _ = tlv(certificate, 0)
 found = False
-for i, line in enumerate(lines):
-    m = re.match(r"\s+(1\.3\.6\.1\.4\.1\.57264\.1\.\d+):", line)
-    if not m:
+for tag, value in children(tbs):
+    if tag != 0xA3:  # [3]: the extensions
         continue
-    found = True
-    value = lines[i + 1].strip() if i + 1 < len(lines) else ""
-    # A value is a DER UTF8String shown as text: a tag and length, then it.
-    value = re.sub(r"^[^A-Za-z0-9]{0,4}", "", value)
-    print("  %-42s %s" % (names.get(m.group(1), m.group(1)), value))
+    _, extensions, _ = tlv(value, 0)
+    for _, extension in children(extensions):
+        parts = list(children(extension))
+        ext_oid, content = oid(parts[0][1]), parts[-1][1]
+        if not ext_oid.startswith("1.3.6.1.4.1.57264.1."):
+            continue
+        found = True
+        # From .8 on the value is a DER UTF8String; before, the bare text.
+        if content[:1] == b"\x0c":
+            _, content, _ = tlv(content, 0)
+        print("  %-42s %s" % (names.get(ext_oid, ext_oid), content.decode("utf-8", "replace")))
 if not found:
-    print("  none")'
+    print("  none")
+PY
 
 if [ -n "${KEEP_CERT:-}" ]; then
   cp "${work}/cert.pem" "${KEEP_CERT}"
