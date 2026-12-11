@@ -4,8 +4,8 @@ github.com/ProtonMail/go-crypto v1.5.2 h1:cucYnvqcY7UOXVD//mSyjeaPY0SSN3v5cDkYPx
 github.com/ProtonMail/go-crypto v1.5.2/go.mod h1:/RaSu30DaKO4RY+XdV/ACcCcZkGr7AhUIduq5sjzzCo=
 github.com/adrg/xdg v0.5.3 h1:xRnxJXne7+oWDatRhR1JLnvuccuIeCoBu2rtuLqQB78=
 github.com/adrg/xdg v0.5.3/go.mod h1:nlTsY+NNiCBGCK2tpm09vRqfVzrc2fLmXGpBLF0zlTQ=
-github.com/carabiner-dev/command v0.3.4 h1:32MHCUmtz28WqhSUAivpY95bNxTsua5zuSko/2ifeeo=
-github.com/carabiner-dev/command v0.3.4/go.mod h1:k946eY40zPkWUQww1FXphDIcqtMa9ZqQLlhBAHJvOos=
+github.com/carabiner-dev/command v0.3.5 h1:NyIqdLdvqXsVf635F+PAX3puNjbJvimO69KUZovMBuY=
+github.com/carabiner-dev/command v0.3.5/go.mod h1:TYbRYWplH9kuo+NPBVSvH51/6tgVSEVquQfYzqm75lE=
 github.com/chainguard-dev/clog v1.8.1 h1:Lab3GEDsVm1J9XGlpWEBuzXX7eETRmd0vN5PYoNyT+Y=
 github.com/chainguard-dev/clog v1.8.1/go.mod h1:5MQOZi+Iu7fV7GcJG8ag8rCB5elEOpqRMKEASgnGVdo=
 github.com/cloudflare/circl v1.6.5 h1:O64F26HEqNhznd/hrC5KZXVKYuKM2rx4deZDTc4ihQA=

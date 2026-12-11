@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/adrg/xdg v0.5.3
-	github.com/carabiner-dev/command v0.3.4
+	github.com/carabiner-dev/command v0.3.5
 	github.com/chainguard-dev/clog v1.8.1
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/policylabs/signer v0.7.0
