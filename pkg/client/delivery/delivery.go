@@ -97,6 +97,14 @@ type Verdict struct {
 	App            string
 	InstallationID string
 	RepositoryID   string
+	// ExchangeErr is why a delivery that was to be exchanged has no token
+	// though the exchange never refused the repository one: it gave no
+	// answer (no exchanger took the request, the tenant lookup was down)
+	// and the delivery was verified alone. Nil when the delivery was
+	// exchanged, was not to be, or is of a repository that gets no token.
+	// The delivery is GitHub's either way; what its token was for may
+	// want to fail rather than go on as if the repository had none.
+	ExchangeErr error
 }
 
 // Verifier has deliveries verified and exchanged.
@@ -152,8 +160,10 @@ func Subject(signature string, body []byte) (string, error) {
 //
 // It returns ErrInvalid when the delivery is not GitHub's. A delivery that
 // is GitHub's always gets a Verdict, with no token when the repository
-// gets none. Any other error means the exchange gave no answer, and the
-// delivery is neither to be trusted nor rejected as forged.
+// gets none, or when the exchange could not say (Verdict.ExchangeErr
+// tells the two apart). Any other error means the exchange gave no answer
+// on the delivery itself, which is neither to be trusted nor rejected as
+// forged.
 func (v *Verifier) Take(ctx context.Context, signature string, body []byte, forRepository bool) (*Verdict, error) {
 	subject, err := Subject(signature, body)
 	if err != nil {
@@ -184,6 +194,7 @@ func (v *Verifier) Take(ctx context.Context, signature string, body []byte, forR
 	if verr != nil {
 		return nil, fmt.Errorf("%w (and exchanging it: %w)", verr, err)
 	}
+	verdict.ExchangeErr = err
 	return verdict, nil
 }
 

@@ -113,8 +113,8 @@ func TestTakeExchangesARepositorysDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Take: %v", err)
 	}
-	if got.RepositoryToken != "repo-token" {
-		t.Errorf("token = %q", got.RepositoryToken)
+	if got.RepositoryToken != "repo-token" || got.ExchangeErr != nil {
+		t.Errorf("token = %q, exchange error %v", got.RepositoryToken, got.ExchangeErr)
 	}
 	if len(ex.tokenForms) != 1 || len(ex.verifyForms) != 0 {
 		t.Fatalf("calls: %d exchanges, %d verifications; want one exchange", len(ex.tokenForms), len(ex.verifyForms))
@@ -153,8 +153,8 @@ func TestTakeReadsTheExchangesRefusal(t *testing.T) {
 	for _, code := range []string{"invalid_target", "invalid_scope"} {
 		ex := &exchangeServer{token: oauthError(http.StatusBadRequest, code, "repository is not connected")}
 		got, err := ex.start(t).Take(ctx, signature, body, true)
-		if err != nil || got.RepositoryToken != "" {
-			t.Errorf("%s: %+v, %v; want a verdict with no token", code, got, err)
+		if err != nil || got.RepositoryToken != "" || got.ExchangeErr != nil {
+			t.Errorf("%s: %+v, %v; want a verdict with no token, and no failure of the exchange", code, got, err)
 		}
 		if len(ex.verifyForms) != 0 {
 			t.Errorf("%s: verified again, though the exchange verifies before it refuses", code)
@@ -173,6 +173,11 @@ func TestTakeReadsTheExchangesRefusal(t *testing.T) {
 		got, err := ex.start(t).Take(ctx, signature, body, true)
 		if err != nil || got.RepositoryToken != "" || got.InstallationID != "77" {
 			t.Errorf("%s: %+v, %v; want a verified delivery with no token", label, got, err)
+		}
+		// And it says the token is missing for want of an answer, not
+		// because the repository gets none.
+		if got != nil && got.ExchangeErr == nil {
+			t.Errorf("%s: the verdict does not say the exchange gave no answer", label)
 		}
 
 		// And when that says it is not GitHub's, it is not.
@@ -194,7 +199,7 @@ func TestTakeVerifiesADeliveryOfNoRepository(t *testing.T) {
 	ctx := context.Background()
 	ex := &exchangeServer{verify: verified}
 	got, err := ex.start(t).Take(ctx, signature, body, false)
-	if err != nil || got.RepositoryToken != "" || got.InstallationID != "77" || got.App != "syslink-github" {
+	if err != nil || got.RepositoryToken != "" || got.InstallationID != "77" || got.App != "syslink-github" || got.ExchangeErr != nil {
 		t.Fatalf("Take: %+v, %v", got, err)
 	}
 	if len(ex.tokenForms) != 0 || len(ex.verifyForms) != 1 {
