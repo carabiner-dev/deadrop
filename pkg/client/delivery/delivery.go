@@ -20,7 +20,11 @@
 //     it verifies under;
 //   - a delivery about no repository (an installation's, an
 //     organization's), or one the service has no use of a token for, is
-//     worth no token, and is verified alone (VerifyPath).
+//     worth no token, and is verified alone (VerifyPath);
+//   - a delivery can be exchanged again, later, for another token it is
+//     worth (Exchange): an identity to sign with, for what the delivery
+//     started. The service keeps the delivery, not a credential, and the
+//     exchange verifies it each time.
 //
 // What a service may ask for is the exchange's to say: its exchanger pins
 // the App, the actor, the audience and the scopes. Nothing here parses or
@@ -176,7 +180,7 @@ func (v *Verifier) Take(ctx context.Context, signature string, body []byte, forR
 	if !forRepository {
 		return v.verify(ctx, subject, actor)
 	}
-	token, err := v.exchange(ctx, subject, actor)
+	token, err := v.exchange(ctx, subject, actor, v.audience, v.scopes)
 	switch {
 	case err == nil:
 		return &Verdict{RepositoryToken: token}, nil
@@ -198,14 +202,41 @@ func (v *Verifier) Take(ctx context.Context, signature string, body []byte, forR
 	return verdict, nil
 }
 
-// exchange exchanges the delivery for the repository's token.
-func (v *Verifier) exchange(ctx context.Context, subject, actor string) (string, error) {
+// Exchange exchanges a delivery, as Subject renders it, for another token
+// it is worth: one for audience, asked with scopes, which the service has
+// an exchanger of deliveries for beside the one Take asks. It is how a
+// service gets, when the work a delivery started comes to need it, a
+// credential it does not ask for on every delivery: the identity it signs
+// with (audience "sigstore", no scope). The delivery is verified again by
+// the exchange, so it need not have gone through Take, and the token is
+// whoever's the exchanger says the delivery speaks for.
+//
+// It returns ErrInvalid when the delivery is not GitHub's and
+// ErrNotOnboarded when it is and the exchange refused it this token (the
+// repository is not onboarded, or what the token is of is turned off).
+// Any other error means the exchange gave no answer. The token is opaque.
+func (v *Verifier) Exchange(ctx context.Context, subject, audience string, scopes ...string) (string, error) {
+	if subject == "" {
+		return "", fmt.Errorf("%w: no delivery", ErrInvalid)
+	}
+	if audience == "" {
+		return "", errors.New("no audience to exchange the delivery for")
+	}
+	actor, err := v.identity.GetJWT(ctx)
+	if err != nil {
+		return "", fmt.Errorf("getting identity token: %w", err)
+	}
+	return v.exchange(ctx, subject, actor, audience, scopes)
+}
+
+// exchange exchanges the delivery for a token of what it speaks for.
+func (v *Verifier) exchange(ctx context.Context, subject, actor, audience string, scopes []string) (string, error) {
 	resp, err := v.exchanger.ExchangeToken(ctx, &exchange.ExchangeRequest{
 		SubjectToken:     subject,
 		SubjectTokenType: SubjectTokenType,
 		ActorToken:       actor,
-		Audience:         []string{v.audience},
-		Scope:            v.scopes,
+		Audience:         []string{audience},
+		Scope:            scopes,
 	})
 	if err != nil {
 		return "", classify(err)

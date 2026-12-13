@@ -56,7 +56,7 @@ func (e *exchangeServer) start(t *testing.T) *Verifier {
 	mux.HandleFunc(VerifyPath, answer(&e.verifyForms, &e.verify))
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return New(identity("the-link"), srv.URL+"/", "https://argus.example/", linkScopes...)
+	return New(identity(theLink), srv.URL+"/", "https://argus.example/", linkScopes...)
 }
 
 func oauthError(status int, code, description string) func(url.Values) (int, string) {
@@ -69,7 +69,11 @@ func verified(url.Values) (status int, body string) {
 	return http.StatusOK, `{"verified":true,"app":"syslink-github","installation_id":"77","repository_id":"","event_sha256":"feed"}`
 }
 
-const readScope = "attestations:read"
+const (
+	readScope = "attestations:read"
+	// theLink is the identity token the service presents as the actor.
+	theLink = "the-link"
+)
 
 // linkScopes are what a system link asks a repository's token for.
 var linkScopes = []string{readScope, "attestations:write", "policies:read"}
@@ -124,7 +128,7 @@ func TestTakeExchangesARepositorysDelivery(t *testing.T) {
 	for field, want := range map[string]string{
 		"subject_token":      sent,
 		"subject_token_type": SubjectTokenType,
-		"actor_token":        "the-link",
+		"actor_token":        theLink,
 		"audience":           "https://argus.example/",
 		"scope":              "attestations:read attestations:write policies:read",
 	} {
@@ -206,7 +210,7 @@ func TestTakeVerifiesADeliveryOfNoRepository(t *testing.T) {
 		t.Fatalf("calls: %d exchanges, %d verifications; want one verification", len(ex.tokenForms), len(ex.verifyForms))
 	}
 	sent, _ := Subject(signature, body) //nolint:errcheck // checked in TestSubject
-	if form := ex.verifyForms[0]; form.Get("delivery") != sent || form.Get("actor_token") != "the-link" {
+	if form := ex.verifyForms[0]; form.Get("delivery") != sent || form.Get("actor_token") != theLink {
 		t.Errorf("verification form = %v", form)
 	}
 
@@ -286,5 +290,95 @@ func TestRepositoryTokenContext(t *testing.T) {
 	}
 	if got := RepositoryToken(WithRepositoryToken(ctx, "tok")); got != "tok" {
 		t.Errorf("token = %q", got)
+	}
+}
+
+// A delivery is exchanged again for another token it is worth: the request
+// carries the delivery and this service as the actor, for the audience and
+// scopes asked this time, not the ones Take asks.
+func TestExchangeAsksForAnotherToken(t *testing.T) {
+	ex := &exchangeServer{token: func(url.Values) (int, string) {
+		return http.StatusOK, `{"access_token":"signing-token","token_type":"Bearer","expires_in":600}`
+	}}
+	v := ex.start(t)
+	subject, err := Subject(signature, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	token, err := v.Exchange(context.Background(), subject, "sigstore")
+	if err != nil || token != "signing-token" {
+		t.Fatalf("Exchange = %q, %v", token, err)
+	}
+	if len(ex.tokenForms) != 1 || len(ex.verifyForms) != 0 {
+		t.Fatalf("%d exchange(s) and %d verification(s), want one exchange", len(ex.tokenForms), len(ex.verifyForms))
+	}
+	form := ex.tokenForms[0]
+	if form.Get("subject_token") != subject || form.Get("subject_token_type") != SubjectTokenType ||
+		form.Get("actor_token") != theLink || form.Get("audience") != "sigstore" ||
+		form.Get("scope") != "" || form.Get("resource") != "" {
+		t.Errorf("form = %v, want the delivery, the actor, the audience asked and nothing else", form)
+	}
+
+	if _, err := v.Exchange(context.Background(), subject, "https://other.example", readScope); err != nil {
+		t.Fatal(err)
+	}
+	if got := ex.tokenForms[1]; got.Get("audience") != "https://other.example" || got.Get("scope") != readScope {
+		t.Errorf("form = %v, want the audience and the scope asked", got)
+	}
+}
+
+// The exchange's refusals read as they do for Take, and nothing is asked
+// without a delivery, an audience or an identity.
+func TestExchangeReadsTheExchangesRefusal(t *testing.T) {
+	subject, err := Subject(signature, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, tc := range map[string]struct {
+		answer func(url.Values) (int, string)
+		want   error
+	}{
+		"a forged delivery":  {oauthError(http.StatusUnauthorized, "invalid_token", "the delivery does not verify"), ErrInvalid},
+		"nothing to sign as": {oauthError(http.StatusForbidden, "invalid_scope", "service account is disabled"), ErrNotOnboarded},
+		"not onboarded":      {oauthError(http.StatusBadRequest, "invalid_target", "no tenant"), ErrNotOnboarded},
+	} {
+		ex := &exchangeServer{token: tc.answer}
+		token, err := ex.start(t).Exchange(context.Background(), subject, "sigstore")
+		if !errors.Is(err, tc.want) || token != "" {
+			t.Errorf("%s: %q, %v; want %v", label, token, err, tc.want)
+		}
+	}
+
+	ex := &exchangeServer{token: oauthError(http.StatusServiceUnavailable, "temporarily_unavailable", "lookup down")}
+	if _, err := ex.start(t).Exchange(context.Background(), subject, "sigstore"); err == nil || errors.Is(err, ErrInvalid) || errors.Is(err, ErrNotOnboarded) {
+		t.Errorf("an exchange that gave no answer: %v; want an error that is neither refusal", err)
+	}
+
+	ex = &exchangeServer{}
+	v := ex.start(t)
+	if _, err := v.Exchange(context.Background(), "", "sigstore"); !errors.Is(err, ErrInvalid) {
+		t.Errorf("no delivery: %v, want ErrInvalid", err)
+	}
+	if _, err := v.Exchange(context.Background(), subject, ""); err == nil {
+		t.Error("no audience: exchanged")
+	}
+	v.identity = identity("")
+	if _, err := v.Exchange(context.Background(), subject, "sigstore"); err == nil {
+		t.Error("no identity: exchanged")
+	}
+	if len(ex.tokenForms) != 0 {
+		t.Errorf("%d request(s) sent that could not be made", len(ex.tokenForms))
+	}
+}
+
+func TestDeliveryContext(t *testing.T) {
+	ctx := context.Background()
+	if Delivery(ctx) != "" || Delivery(WithDelivery(ctx, "")) != "" {
+		t.Error("a context without a delivery carries one")
+	}
+	with := WithRepositoryToken(WithDelivery(ctx, "sig.body"), "tok")
+	if Delivery(with) != "sig.body" || RepositoryToken(with) != "tok" {
+		t.Errorf("delivery %q token %q, want both kept apart", Delivery(with), RepositoryToken(with))
 	}
 }
