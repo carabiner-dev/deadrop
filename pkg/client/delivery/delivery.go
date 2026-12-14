@@ -85,6 +85,16 @@ var (
 	// it. The normal case for a repository carabiner does not work with;
 	// the delivery is still to be handled.
 	ErrNotOnboarded = errors.New("the repository is not onboarded in carabiner")
+	// ErrRefused reports, of a delivery that got no token, that the
+	// platform knows the repository and denied it this token: its
+	// namespace is suspended, or what the token is of is turned off (the
+	// account to sign as is disabled). Such an error is ErrNotOnboarded as
+	// well, since the delivery is GitHub's and has no token either way;
+	// one that is ErrNotOnboarded alone is of a repository the platform
+	// does not work with at all. The difference is for a caller that does
+	// something else for a repository that is not the platform's, and
+	// must not do it for one that was told no.
+	ErrRefused = errors.New("the platform refused the repository this token")
 )
 
 // Verdict is what a verified delivery is worth.
@@ -212,8 +222,9 @@ func (v *Verifier) Take(ctx context.Context, signature string, body []byte, forR
 // whoever's the exchanger says the delivery speaks for.
 //
 // It returns ErrInvalid when the delivery is not GitHub's and
-// ErrNotOnboarded when it is and the exchange refused it this token (the
-// repository is not onboarded, or what the token is of is turned off).
+// ErrNotOnboarded when it is and gets no such token: the repository is not
+// one the platform works with, or (the error is then ErrRefused too) the
+// platform denied it, because what the token is of is turned off.
 // Any other error means the exchange gave no answer. The token is opaque.
 func (v *Verifier) Exchange(ctx context.Context, subject, audience string, scopes ...string) (string, error) {
 	if subject == "" {
@@ -250,12 +261,14 @@ func (v *Verifier) exchange(ctx context.Context, subject, actor, audience string
 // classify reads the exchange's refusal. Its client folds the OAuth error
 // into text, so the codes are the signal: invalid_token for a subject that
 // did not verify, unless it is this service's own actor token that failed;
-// invalid_target and invalid_scope for a repository keystone gives no
-// token.
+// invalid_target for a repository keystone knows nothing to answer for,
+// and invalid_scope for one it knows and denies.
 func classify(err error) error {
 	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "invalid_target"), strings.Contains(msg, "invalid_scope"):
+	case strings.Contains(msg, "invalid_scope"):
+		return fmt.Errorf("%w: %w: %s", ErrNotOnboarded, ErrRefused, msg)
+	case strings.Contains(msg, "invalid_target"):
 		return fmt.Errorf("%w: %s", ErrNotOnboarded, msg)
 	case strings.Contains(msg, "invalid_token") && !strings.Contains(msg, "actor token"):
 		return fmt.Errorf("%w: %s", ErrInvalid, msg)

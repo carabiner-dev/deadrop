@@ -348,6 +348,11 @@ func TestExchangeReadsTheExchangesRefusal(t *testing.T) {
 		if !errors.Is(err, tc.want) || token != "" {
 			t.Errorf("%s: %q, %v; want %v", label, token, err, tc.want)
 		}
+		// A repository the platform knows and denies is told apart from
+		// one it does not work with.
+		if got, want := errors.Is(err, ErrRefused), label == "nothing to sign as"; got != want {
+			t.Errorf("%s: refused = %t, want %t (%v)", label, got, want, err)
+		}
 	}
 
 	ex := &exchangeServer{token: oauthError(http.StatusServiceUnavailable, "temporarily_unavailable", "lookup down")}
