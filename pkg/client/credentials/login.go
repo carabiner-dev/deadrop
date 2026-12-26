@@ -14,11 +14,9 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"sort"
 	"time"
 
 	"github.com/chainguard-dev/clog"
-	"github.com/policylabs/signer/sts"
 	"golang.org/x/term"
 
 	"github.com/carabiner-dev/deadrop/pkg/client/exchange"
@@ -32,9 +30,9 @@ const BrowserLoginTimeout = 5 * time.Minute
 // Login obtains a Carabiner identity token from the deadrop server at
 // serverURL.
 //
-// It first probes the registered STS providers (sts.DefaultProviders from
-// policylabs/signer) for ambient identity provider credentials, such as
-// the GitHub Actions or GitLab CI OIDC tokens. The first available IdP token
+// It first probes the registered STS providers (AmbientToken) for ambient
+// identity provider credentials, such as the GitHub Actions or GitLab CI
+// OIDC tokens. The first available IdP token
 // is exchanged at the deadrop server for a Carabiner identity (headless
 // login).
 //
@@ -51,29 +49,18 @@ func Login(ctx context.Context, serverURL, loginURL string) (string, error) {
 		return "", errors.New("server URL is required")
 	}
 
-	// Probe the ambient STS providers in deterministic order. A provider
-	// returning a nil token means its environment was not detected.
-	names := make([]string, 0, len(sts.DefaultProviders))
-	for name := range sts.DefaultProviders {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	for _, name := range names {
-		idpToken, err := sts.DefaultProviders[name].Provide(ctx, serverURL)
-		if err != nil {
-			return "", fmt.Errorf("reading ambient credentials from %s: %w", name, err)
-		}
-		if idpToken == nil || idpToken.RawString == "" {
-			continue
-		}
-
+	// Probe the ambient STS providers in their order.
+	idpToken, name, err := AmbientToken(ctx, serverURL)
+	switch {
+	case err == nil:
 		clog.FromContext(ctx).Debug("Found ambient credentials, performing headless login", "provider", name)
-		token, err := HeadlessLogin(ctx, serverURL, idpToken.RawString)
+		token, err := HeadlessLogin(ctx, serverURL, idpToken)
 		if err != nil {
 			return "", fmt.Errorf("logging in with %s credentials: %w", name, err)
 		}
 		return token, nil
+	case !errors.Is(err, ErrNoWorkloadIdentity):
+		return "", err
 	}
 
 	// No ambient credentials. Only fall back to the browser flow when a
